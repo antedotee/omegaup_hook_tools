@@ -69,6 +69,7 @@ RUN npm install -g yarn && \
         eslint@7.30.0 \
         eslint_d@10.1.3 \
         eslint-config-prettier@8.3.0 \
+        oxfmt@0.79.0 \
         prettier-plugin-karel@1.0.2 \
         prettier@2.1.2 \
         stylelint-config-standard@21.0.0 \

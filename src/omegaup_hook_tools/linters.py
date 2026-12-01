@@ -54,6 +54,8 @@ def _which(program: Text) -> Text:
 _TIDY_PATH = os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/tidy')
 _PRETTIER_RE = re.compile(r'^(?:[^\s:]+\s*)?[^\s:]+: (.*) \((\d+):(\d+)\)\s*$')
 _DIAGNOSTIC_RE = re.compile(r'^([^:\s]+):(\d+):(\d+): (.*)$')
+_OXC_MESSAGE_RE = re.compile(r'^\s*[x\u00d7!] (.*)$')
+_OXC_LOCATION_RE = re.compile(r'^\s*,-\[(.+):(\d+):(\d+)\]$')
 
 Options = Mapping[str, Any]
 ContentsCallback = Callable[[str], bytes]
@@ -151,6 +153,73 @@ def _process_diagnostics_output(
                 col=int(match.group(3)) or None,
             ))
     return diagnostics
+
+
+def _write_files(root: str, files: Mapping[str, bytes]) -> None:
+    '''Writes |files| under |root|, keeping their relative paths.'''
+    for filename, contents in files.items():
+        path = os.path.join(root, filename)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with open(path, 'wb') as outfile:
+            outfile.write(contents)
+
+
+def _parse_oxc_diagnostics(
+        output: str,
+        files: Mapping[str, bytes]) -> Dict[str, List[Diagnostic]]:
+    '''Parses the graphical diagnostics that Oxc tools print.
+
+    Each diagnostic starts with a "x <message>" line and points to its
+    location with a ",-[<path>:<line>:<col>]" line.
+    '''
+    diagnostics: Dict[str, List[Diagnostic]] = {}
+    message = ''
+    for line in output.split('\n'):
+        message_match = _OXC_MESSAGE_RE.match(line)
+        if message_match:
+            message = message_match.group(1)
+            continue
+        location_match = _OXC_LOCATION_RE.match(line)
+        if not location_match or location_match.group(1) not in files:
+            continue
+        filename = location_match.group(1)
+        lines = files[filename].decode('utf-8').split('\n')
+        lineno = int(location_match.group(2))
+        diagnostics.setdefault(filename, []).append(
+            Diagnostic(
+                message,
+                filename=filename,
+                lineno=lineno,
+                line=(lines[lineno - 1].rstrip()
+                      if lineno <= len(lines) else ''),
+                col=int(location_match.group(3)) or None,
+            ))
+    return diagnostics
+
+
+def _check_oxfmt_output(filename: str, contents: bytes,
+                        new_contents: bytes) -> None:
+    '''Rejects Oxfmt output that changes what the code means.
+
+    Oxfmt rewrites the Vue `>>>` deep combinator in SCSS as `> > >`, which
+    selects different elements, so the file must use `::v-deep` instead.
+    '''
+    if new_contents.count(b'>>>') >= contents.count(b'>>>'):
+        return
+    lines = contents.decode('utf-8').split('\n')
+    raise LinterException(
+        'Oxfmt errors',
+        fixable=False,
+        diagnostics=[
+            Diagnostic(
+                ('Oxfmt changes the >>> combinator in SCSS into > > >. '
+                 'Use ::v-deep instead.'),
+                filename=filename,
+                lineno=lineno,
+                line=line.rstrip(),
+                col=line.index('>>>') + 1,
+            ) for lineno, line in enumerate(lines, start=1) if '>>>' in line
+        ])
 
 
 def _custom_command(command: Text, filename: Text,
@@ -1242,6 +1311,67 @@ class EslintLinter(Linter):
     @property
     def name(self) -> Text:
         return 'eslint'
+
+
+class OxfmtLinter(Linter):
+    '''Runs the Oxfmt formatter once over all files.'''
+    # pylint: disable=R0903
+
+    batch = True
+
+    def __init__(self, options: Optional[Options] = None) -> None:
+        super().__init__()
+        self.__options = options or {}
+
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Dict[str, Union[SingleResult, LinterException]]:
+        config = os.path.abspath(
+            self.__options.get(
+                'config',
+                os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/oxfmtrc.json')))
+        with tempfile.TemporaryDirectory(prefix='oxfmt_linter_') as tmpdir:
+            _write_files(tmpdir, files)
+            args = [_which('oxfmt'), f'--config={config}', *files]
+            logging.debug('lint_oxfmt: Running %s', args)
+            # Running from |tmpdir| keeps the project's ignore files from
+            # skipping the files that were explicitly requested.
+            result = subprocess.run(args,
+                                    check=False,
+                                    cwd=tmpdir,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    universal_newlines=True)
+            diagnostics = _parse_oxc_diagnostics(result.stdout, files)
+            if result.returncode != 0 and not diagnostics:
+                raise LinterException(result.stdout, fixable=False)
+            results: Dict[str, Union[SingleResult, LinterException]] = {}
+            for filename, contents in files.items():
+                if filename in diagnostics:
+                    results[filename] = LinterException(
+                        'Oxfmt errors',
+                        fixable=False,
+                        diagnostics=diagnostics[filename])
+                    continue
+                with open(os.path.join(tmpdir, filename), 'rb') as formatted:
+                    new_contents = formatted.read()
+                try:
+                    _check_oxfmt_output(filename, contents, new_contents)
+                except LinterException as lex:
+                    results[filename] = lex
+                    continue
+                results[filename] = SingleResult(new_contents, ['oxfmt'])
+        return results
+
+    def run_one(self, filename: str, contents: bytes) -> SingleResult:
+        result = self.run_batch({filename: contents})[filename]
+        if isinstance(result, LinterException):
+            raise result
+        return result
+
+    @property
+    def name(self) -> Text:
+        return 'oxfmt'
 
 
 class CustomLinter(Linter):

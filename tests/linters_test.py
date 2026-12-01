@@ -213,6 +213,49 @@ class TestLinters(unittest.TestCase):
                  for d in lex.exception.diagnostics],
                 [(os.path.join(tmpdir, 'b', 'utils.py'), 1, 'Y: int = "y"')])
 
+    def test_oxfmt(self) -> None:
+        """Tests OxfmtLinter."""
+
+        linter = linters.OxfmtLinter()
+
+        results = linter.run_batch({
+            'a.js': b'const a = {b:"c"}\n',
+            'src/b.ts': b'let x:number=1\n',
+            'c.vue': (b'<template>\n<div  :a="b">hi</div>\n</template>\n'),
+            'd.css': b'a{color:red}\n',
+            'bad.js': b'const = ;\n',
+            'deep.scss': b'.a >>> .b {\n  color: red;\n}\n',
+            'deep.css': b'.a >>> .b {\n  color: red;\n}\n',
+        })
+        css = results['deep.css']
+        assert isinstance(css, linters.LinterException)
+        self.assertEqual([(d.filename, d.lineno, d.col)
+                          for d in css.diagnostics], [('deep.css', 1, 5)])
+        deep = results['deep.scss']
+        assert isinstance(deep, linters.LinterException)
+        self.assertEqual([(d.filename, d.lineno, d.col)
+                          for d in deep.diagnostics], [('deep.scss', 1, 4)])
+        self.assertEqual(results['a.js'],
+                         linters.SingleResult(b"const a = { b: 'c' };\n",
+                                              ['oxfmt']))
+        self.assertEqual(results['src/b.ts'],
+                         linters.SingleResult(b'let x: number = 1;\n',
+                                              ['oxfmt']))
+        self.assertEqual(
+            results['c.vue'],
+            linters.SingleResult(
+                b'<template>\n  <div :a="b">hi</div>\n</template>\n',
+                ['oxfmt']))
+        self.assertEqual(
+            results['d.css'],
+            linters.SingleResult(b'a {\n  color: red;\n}\n', ['oxfmt']))
+        error = results['bad.js']
+        assert isinstance(error, linters.LinterException)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.col, d.message)
+             for d in error.diagnostics],
+            [('bad.js', 1, 7, 'Unexpected token')])
+
 if __name__ == '__main__':
     unittest.main()
 
