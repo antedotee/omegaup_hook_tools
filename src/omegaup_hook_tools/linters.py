@@ -52,10 +52,12 @@ def _which(program: Text) -> Text:
 
 
 _TIDY_PATH = os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/tidy')
+_OXFMT_CONFIG = os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/oxfmtrc.json')
 _PRETTIER_RE = re.compile(r'^(?:[^\s:]+\s*)?[^\s:]+: (.*) \((\d+):(\d+)\)\s*$')
 _DIAGNOSTIC_RE = re.compile(r'^([^:\s]+):(\d+):(\d+): (.*)$')
 _OXC_MESSAGE_RE = re.compile(r'^\s*[x\u00d7!] (.*)$')
-_OXC_LOCATION_RE = re.compile(r'^\s*,-\[(.+):(\d+):(\d+)\]$')
+_OXC_LOCATION_RE = re.compile(
+    r'^\s*(?:,-|\u256d\u2500)\[(.+):(\d+):(\d+)\]$')
 
 Options = Mapping[str, Any]
 ContentsCallback = Callable[[str], bytes]
@@ -235,30 +237,20 @@ def _custom_command(command: Text, filename: Text,
 def _lint_javascript(filename: Text,
                      contents: bytes,
                      extra_commands: Optional[Sequence[Text]] = None) -> bytes:
-    '''Runs prettier on |contents|.'''
-
-    lines = contents.decode('utf-8').split('\n')
+    '''Runs Oxfmt on |contents|, then any extra commands.'''
+    # Keep the shebang unmodified.
+    header = b''
+    if contents.startswith(b'#!'):
+        header, contents = contents.split(b'\n', 1)
+        header += b'\n'
+    contents = _lint_oxfmt(contents, filename)
+    if not extra_commands:
+        return header + contents
     with tempfile.NamedTemporaryFile(suffix='.js') as js_out:
-        # Keep the shebang unmodified.
-        header = b''
-        if contents.startswith(b'#!'):
-            header, contents = contents.split(b'\n', 1)
-            header += b'\n'
-
         js_out.write(contents)
         js_out.flush()
-
-        commands = [
-            [
-                _which('prettier'), '--single-quote', '--trailing-comma=all',
-                '--no-config', '--write', js_out.name
-            ],
-        ] + [
-            _custom_command(command, js_out.name, filename)
-            for command in (extra_commands or [])
-        ]
-
-        for args in commands:
+        for args in (_custom_command(command, js_out.name, filename)
+                     for command in extra_commands):
             try:
                 logging.debug('lint_javascript: Running %s', args)
                 subprocess.run(args,
@@ -267,6 +259,7 @@ def _lint_javascript(filename: Text,
                                stderr=subprocess.STDOUT,
                                universal_newlines=True)
             except subprocess.CalledProcessError as cpe:
+                lines = contents.decode('utf-8').split('\n')
                 diagnostics: List[Diagnostic] = []
                 for line in cpe.output.strip().split('\n'):
                     match = _PRETTIER_RE.match(line)
@@ -283,7 +276,6 @@ def _lint_javascript(filename: Text,
                 raise LinterException('JavaScript lint errors',
                                       fixable=False,
                                       diagnostics=diagnostics) from cpe
-
         with open(js_out.name, 'rb') as js_in:
             return header + js_in.read()
 
@@ -310,6 +302,33 @@ def _lint_html(contents: bytes, strict: bool) -> bytes:
         return result.stdout
 
     raise LinterException(result.stderr.decode('utf-8', errors='replace'))
+
+
+def _lint_oxfmt(contents: bytes, filename: Text) -> bytes:
+    '''Runs Oxfmt on |contents|.'''
+    args = [
+        _which('oxfmt'),
+        f'--config={_OXFMT_CONFIG}',
+        f'--stdin-filepath={filename}',
+    ]
+    logging.debug('lint_oxfmt: Running %s', args)
+    result = subprocess.run(args,
+                            input=contents,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.PIPE,
+                            check=False,
+                            cwd=git_tools.HOOK_TOOLS_ROOT)
+    if result.returncode != 0:
+        output = (result.stdout + result.stderr).decode('utf-8',
+                                                        errors='replace')
+        raise LinterException(
+            'lint errors',
+            fixable=False,
+            diagnostics=_parse_oxc_diagnostics(output, {
+                filename: contents
+            }).get(filename, []))
+    _check_oxfmt_output(filename, contents, result.stdout)
+    return result.stdout
 
 
 def _lint_prettier(contents: bytes, filename: Text) -> bytes:
@@ -447,7 +466,7 @@ class Linter:
 
 
 class JavaScriptLinter(Linter):
-    '''Runs the Google Closure Compiler linter+prettier against |files|.'''
+    '''Runs Oxfmt and any extra commands against |files|.'''
 
     # pylint: disable=R0903
 
@@ -472,7 +491,7 @@ class JavaScriptLinter(Linter):
 
 
 class TypeScriptLinter(Linter):
-    '''Runs prettier against |files|.'''
+    '''Runs Oxfmt against |files|.'''
 
     # pylint: disable=R0903
 
@@ -482,7 +501,7 @@ class TypeScriptLinter(Linter):
 
     def run_one(self, filename: str, contents: bytes) -> SingleResult:
         try:
-            return SingleResult(_lint_prettier(contents, filename),
+            return SingleResult(_lint_oxfmt(contents, filename),
                                 ['typescript'])
         except subprocess.CalledProcessError as cpe:
             raise LinterException(
@@ -518,7 +537,7 @@ class KarelLinter(Linter):
 
 
 class MarkdownLinter(Linter):
-    '''Runs prettier against |files|.'''
+    '''Runs Oxfmt against |files|.'''
 
     # pylint: disable=R0903
 
@@ -528,7 +547,7 @@ class MarkdownLinter(Linter):
 
     def run_one(self, filename: str, contents: bytes) -> SingleResult:
         try:
-            return SingleResult(_lint_prettier(contents, filename),
+            return SingleResult(_lint_oxfmt(contents, filename),
                                 ['markdown'])
         except subprocess.CalledProcessError as cpe:
             raise LinterException(
@@ -541,7 +560,7 @@ class MarkdownLinter(Linter):
 
 
 class JsonLinter(Linter):
-    '''Runs prettier against |files|.'''
+    '''Runs Oxfmt against |files|.'''
 
     # pylint: disable=R0903
 
@@ -551,7 +570,7 @@ class JsonLinter(Linter):
 
     def run_one(self, filename: str, contents: bytes) -> SingleResult:
         try:
-            return SingleResult(_lint_prettier(contents, filename),
+            return SingleResult(_lint_oxfmt(contents, filename),
                                 ['json'])
         except subprocess.CalledProcessError as cpe:
             raise LinterException(
@@ -836,8 +855,8 @@ class VueLinter(Linter):
         if self.__options.get('stylelint', False):
             contents = _lint_stylelint(contents, filename)
 
-        # Finally, run prettier on the whole thing.
-        return SingleResult(_lint_prettier(contents, filename), ['vue'])
+        # Finally, run Oxfmt on the whole thing.
+        return SingleResult(_lint_oxfmt(contents, filename), ['vue'])
 
     @property
     def name(self) -> Text:
@@ -856,8 +875,8 @@ class StyleLinter(Linter):
     def run_one(self, filename: str, contents: bytes) -> SingleResult:
         contents = _lint_stylelint(contents, filename)
 
-        # Finally, run prettier on the whole thing.
-        return SingleResult(_lint_prettier(contents, filename), ['style'])
+        # Finally, run Oxfmt on the whole thing.
+        return SingleResult(_lint_oxfmt(contents, filename), ['style'])
 
     @property
     def name(self) -> Text:
@@ -865,7 +884,7 @@ class StyleLinter(Linter):
 
 
 class HTMLLinter(Linter):
-    '''Runs HTML Tidy + prettier.'''
+    '''Runs HTML Tidy + Oxfmt.'''
 
     # pylint: disable=R0903
 
@@ -877,8 +896,8 @@ class HTMLLinter(Linter):
         contents = _lint_html(
             contents, strict=bool(self.__options.get('strict', False)))
 
-        # Finally, run prettier on the whole thing.
-        return SingleResult(_lint_prettier(contents, filename), ['html'])
+        # Finally, run Oxfmt on the whole thing.
+        return SingleResult(_lint_oxfmt(contents, filename), ['html'])
 
     @property
     def name(self) -> Text:
@@ -1329,7 +1348,7 @@ class OxfmtLinter(Linter):
         config = os.path.abspath(
             self.__options.get(
                 'config',
-                os.path.join(git_tools.HOOK_TOOLS_ROOT, 'data/oxfmtrc.json')))
+                _OXFMT_CONFIG))
         with tempfile.TemporaryDirectory(prefix='oxfmt_linter_') as tmpdir:
             _write_files(tmpdir, files)
             args = [_which('oxfmt'), f'--config={config}', *files]

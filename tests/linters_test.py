@@ -80,6 +80,31 @@ class TestLinters(unittest.TestCase):
             linters.SingleResult(b'#!/usr/bin/node\nreturn;\n',
                                  ['javascript']))
 
+    def test_oxfmt_backed_linters(self) -> None:
+        """Tests the linters that format with Oxfmt."""
+
+        self.assertEqual(
+            linters.TypeScriptLinter().run_one('a.ts', b'let x:number=1\n'),
+            linters.SingleResult(b'let x: number = 1;\n', ['typescript']))
+        self.assertEqual(
+            linters.JsonLinter().run_one('a.json', b'{"a":1,\n"b":[1,2]}\n'),
+            linters.SingleResult(b'{ "a": 1, "b": [1, 2] }\n', ['json']))
+        self.assertEqual(
+            linters.MarkdownLinter().run_one('a.md', b'# T\n*  x\n'),
+            linters.SingleResult(b'# T\n\n- x\n', ['markdown']))
+        with self.assertRaisesRegex(linters.LinterException,
+                                    'lint errors') as lex:
+            linters.TypeScriptLinter().run_one('bad.ts', b'const = ;\n')
+        self.assertEqual([(d.filename, d.lineno, d.col)
+                          for d in lex.exception.diagnostics],
+                         [('bad.ts', 1, 7)])
+        with self.assertRaisesRegex(linters.LinterException,
+                                    'Oxfmt errors'):
+            linters.VueLinter().run_one(
+                'a.vue', (b'<template>\n  <div></div>\n</template>\n\n'
+                          b'<style lang="scss" scoped>\n'
+                          b'.a >>> .b {\n  color: red;\n}\n</style>\n'))
+
     def test_vue(self) -> None:
         """Tests VueLinter."""
 
@@ -117,7 +142,7 @@ class TestLinters(unittest.TestCase):
                 'test.html', b'<!DOCTYPE html>\n<html><head><title /></head>'
                 b'<body>\n<input/></body></html>\n'),
             linters.SingleResult(
-                b'<!DOCTYPE html>\n<html>\n  <head>\n    <title></title>\n'
+                b'<!doctype html>\n<html>\n  <head>\n    <title></title>\n'
                 b'  </head>\n  <body>\n    <input />\n  </body>\n</html>\n',
                 ['html']))
 
