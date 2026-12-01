@@ -1374,6 +1374,76 @@ class OxfmtLinter(Linter):
         return 'oxfmt'
 
 
+class OxlintLinter(Linter):
+    '''Runs the Oxlint linter once over all files.'''
+    # pylint: disable=R0903
+
+    batch = True
+
+    def __init__(self, options: Optional[Options] = None) -> None:
+        super().__init__()
+        self.__options = options or {}
+
+    def run_batch(
+        self, files: Mapping[str, bytes]
+    ) -> Dict[str, Union[SingleResult, LinterException]]:
+        args = [_which('oxlint'), '--fix', '--format=unix']
+        config = self.__options.get('config', '.oxlintrc.json')
+        if os.path.isfile(config):
+            args.append(f'--config={os.path.abspath(config)}')
+        with tempfile.TemporaryDirectory(prefix='oxlint_linter_') as tmpdir:
+            _write_files(tmpdir, files)
+            args.extend(files)
+            logging.debug('lint_oxlint: Running %s', args)
+            result = subprocess.run(args,
+                                    check=False,
+                                    cwd=tmpdir,
+                                    stdout=subprocess.PIPE,
+                                    stderr=subprocess.STDOUT,
+                                    universal_newlines=True)
+            diagnostics: Dict[str, List[Diagnostic]] = {}
+            for line in result.stdout.split('\n'):
+                match = _DIAGNOSTIC_RE.match(line.strip())
+                if not match or match.group(1) not in files:
+                    continue
+                filename = match.group(1)
+                lines = files[filename].decode('utf-8').split('\n')
+                lineno = int(match.group(2))
+                diagnostics.setdefault(filename, []).append(
+                    Diagnostic(
+                        f'[oxlint] {match.group(4)}',
+                        filename=filename,
+                        lineno=lineno,
+                        line=(lines[lineno - 1].rstrip()
+                              if lineno <= len(lines) else ''),
+                        col=int(match.group(3)) or None,
+                    ))
+            if result.returncode != 0 and not diagnostics:
+                raise LinterException(result.stdout, fixable=False)
+            results: Dict[str, Union[SingleResult, LinterException]] = {}
+            for filename in files:
+                if filename in diagnostics:
+                    results[filename] = LinterException(
+                        'Oxlint lint errors',
+                        fixable=False,
+                        diagnostics=diagnostics[filename])
+                    continue
+                with open(os.path.join(tmpdir, filename), 'rb') as fixed:
+                    results[filename] = SingleResult(fixed.read(),
+                                                     ['oxlint'])
+        return results
+
+    def run_one(self, filename: str, contents: bytes) -> SingleResult:
+        result = self.run_batch({filename: contents})[filename]
+        if isinstance(result, LinterException):
+            raise result
+        return result
+
+    @property
+    def name(self) -> Text:
+        return 'oxlint'
+
+
 class CustomLinter(Linter):
     '''A lazily, dynamically-loaded linter.'''
 

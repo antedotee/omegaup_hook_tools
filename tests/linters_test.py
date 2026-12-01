@@ -256,6 +256,30 @@ class TestLinters(unittest.TestCase):
              for d in error.diagnostics],
             [('bad.js', 1, 7, 'Unexpected token')])
 
+    def test_oxlint(self) -> None:
+        """Tests OxlintLinter."""
+
+        linter = linters.OxlintLinter(
+            {'config': os.path.join(os.path.dirname(__file__),
+                                    'data/oxlintrc.json')})
+
+        clean = b'const x = 1;\nexport default x;\n'
+        results = linter.run_batch({
+            'clean.js': clean,
+            'src/fixable.ts': b'var x = 1;\nexport default x;\n',
+            'error.js': b'debugger;\n',
+        })
+        self.assertEqual(results['clean.js'],
+                         linters.SingleResult(clean, ['oxlint']))
+        self.assertEqual(results['src/fixable.ts'],
+                         linters.SingleResult(clean, ['oxlint']))
+        error = results['error.js']
+        assert isinstance(error, linters.LinterException)
+        self.assertFalse(error.fixable)
+        self.assertEqual(
+            [(d.filename, d.lineno, d.line) for d in error.diagnostics],
+            [('error.js', 1, 'debugger;')])
+
 if __name__ == '__main__':
     unittest.main()
 

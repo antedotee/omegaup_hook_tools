@@ -30,6 +30,7 @@ _LINTER_MAPPING: Dict[Text, LinterFactory] = {
     'karel': linters.KarelLinter,
     'markdown': linters.MarkdownLinter,
     'oxfmt': linters.OxfmtLinter,
+    'oxlint': linters.OxlintLinter,
     'php': linters.PHPLinter,
     'problematic-terms': linters.ProblematicTermsLinter,
     'python': linters.PythonLinter,
