@@ -5,6 +5,8 @@
 
 from __future__ import print_function
 
+import os
+import tempfile
 import unittest
 
 from omegaup_hook_tools import linters
@@ -186,6 +188,30 @@ class TestLinters(unittest.TestCase):
             ),
         ])
 
+
+    def test_python_mypy(self) -> None:
+        """Tests that PythonLinter checks all files with mypy."""
+
+        linter = linters.PythonLinter({'mypy': True})
+
+        with tempfile.TemporaryDirectory() as tmpdir:
+            files = {
+                os.path.join(tmpdir, 'a', 'utils.py'): b'X: int = 1\n',
+                os.path.join(tmpdir, 'b', 'utils.py'): b'Y: int = "y"\n',
+                os.path.join(tmpdir, 'main.py'): b'Z: str = "z"\n',
+            }
+            for filename, contents in files.items():
+                os.makedirs(os.path.dirname(filename), exist_ok=True)
+                with open(filename, 'wb') as pyfile:
+                    pyfile.write(contents)
+
+            with self.assertRaisesRegex(linters.LinterException,
+                                        'Python lint errors') as lex:
+                linter.run_all(list(files), files.__getitem__)
+            self.assertEqual(
+                [(d.filename, d.lineno, d.line)
+                 for d in lex.exception.diagnostics],
+                [(os.path.join(tmpdir, 'b', 'utils.py'), 1, 'Y: int = "y"')])
 
 if __name__ == '__main__':
     unittest.main()

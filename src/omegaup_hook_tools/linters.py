@@ -19,7 +19,7 @@ import sys
 import tempfile
 import threading
 from typing import (Any, Callable, Dict, List, Mapping, NamedTuple, Optional,
-                    Pattern, Text, Sequence, Tuple, Union)
+                    Pattern, Set, Text, Sequence, Tuple, Union)
 
 from . import git_tools
 
@@ -934,6 +934,79 @@ class PHPLinter(Linter):
         return 'php'
 
 
+def _mypy_groups(filenames: Sequence[str]) -> List[List[str]]:
+    '''Splits |filenames| so that no group has two files with one module name.
+
+    mypy stops with "Duplicate module named" when two of its arguments map to
+    the same module, so files like a/utils.py and b/utils.py go to different
+    groups. A module name ends with the file stem, or with the directory name
+    for an __init__.py, so files with different last components never collide.
+    '''
+    groups: List[Tuple[Set[str], List[str]]] = []
+    for filename in filenames:
+        name = os.path.splitext(os.path.basename(filename))[0]
+        if name == '__init__':
+            name = os.path.basename(os.path.dirname(filename))
+        for names, group in groups:
+            if name not in names:
+                names.add(name)
+                group.append(filename)
+                break
+        else:
+            groups.append(({name}, [filename]))
+    return [group for _, group in groups]
+
+
+def _run_mypy(filenames: Sequence[str],
+              contents_callback: ContentsCallback) -> List[Diagnostic]:
+    '''Runs one mypy process over |filenames|.'''
+    args = [
+        _which('python3'),
+        '-m',
+        'mypy',
+        '--show-column-numbers',
+        '--strict',
+        '--no-incremental',
+        '--follow-imports=silent',
+        *filenames,
+    ]
+    logging.debug('lint_python: Running %s', args)
+    result = subprocess.run(args,
+                            check=False,
+                            stdout=subprocess.PIPE,
+                            stderr=subprocess.STDOUT,
+                            universal_newlines=True)
+    if result.returncode == 0:
+        return []
+    diagnostics: List[Diagnostic] = []
+    lines: Dict[str, List[str]] = {}
+    for line in result.stdout.split('\n'):
+        match = _DIAGNOSTIC_RE.match(line.strip())
+        if not match:
+            continue
+        filename = os.path.normpath(match.group(1))
+        if filename not in filenames:
+            # Some diagnostics will refer to other code locations, maybe in
+            # other files.
+            continue
+        if filename not in lines:
+            lines[filename] = contents_callback(filename).decode(
+                'utf-8').split('\n')
+        lineno = int(match.group(2))
+        diagnostics.append(
+            Diagnostic(
+                f'[mypy] {match.group(4)}',
+                filename=filename,
+                lineno=lineno,
+                line=(lines[filename][lineno - 1].rstrip()
+                      if lineno <= len(lines[filename]) else ''),
+                col=int(match.group(3)) or None,
+            ))
+    if not diagnostics:
+        raise LinterException(result.stdout, fixable=False)
+    return diagnostics
+
+
 class PythonLinter(Linter):
     '''Runs pycodestyle, pylint, and Mypy.'''
 
@@ -1007,37 +1080,25 @@ class PythonLinter(Linter):
                                                 cpe.output.strip(),
                                                 toolname='pylint'))
 
-            if self.__options.get('mypy', False):
-                args = [
-                    _which('python3'),
-                    '-m',
-                    'mypy',
-                    '--show-column-numbers',
-                    '--strict',
-                    '--no-incremental',
-                    '--follow-imports=silent',
-                    filename,
-                ]
-                try:
-                    logging.debug('lint_python: Running %s', args)
-                    subprocess.run(args,
-                                   check=True,
-                                   stdout=subprocess.PIPE,
-                                   stderr=subprocess.STDOUT,
-                                   universal_newlines=True)
-                except subprocess.CalledProcessError as cpe:
-                    diagnostics.extend(
-                        _process_diagnostics_output(filename,
-                                                    lines,
-                                                    cpe.output.strip(),
-                                                    toolname='mypy'))
-
         if diagnostics:
             diagnostics.sort(key=lambda d: d.lineno or 0)
             raise LinterException('Python lint errors',
                                   fixable=False,
                                   diagnostics=diagnostics)
         return SingleResult(contents, [])
+
+    def run_all(self, filenames: Sequence[str],
+                contents_callback: ContentsCallback) -> MultipleResults:
+        if not self.__options.get('mypy', False):
+            return MultipleResults(new_contents={}, original_contents={})
+        diagnostics: List[Diagnostic] = []
+        for group in _mypy_groups(filenames):
+            diagnostics.extend(_run_mypy(group, contents_callback))
+        if diagnostics:
+            raise LinterException('Python lint errors',
+                                  fixable=False,
+                                  diagnostics=diagnostics)
+        return MultipleResults(new_contents={}, original_contents={})
 
     @property
     def name(self) -> Text:
